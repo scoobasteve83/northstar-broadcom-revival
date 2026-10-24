@@ -23,11 +23,18 @@
 #define WL_BSS_RSSI_OFFSET			82
 #define WL_BSS_NOISE_OFFSET			84
 
+#ifndef WLC_IOCTL_MAGIC
 #define WLC_IOCTL_MAGIC				0x14e46c77
-#define	WLC_IOCTL_MAXLEN			8192
+#endif
+#ifndef WLC_IOCTL_MAXLEN
+#define WLC_IOCTL_MAXLEN			8192
+#endif
 
+#ifndef WLC_CNTRY_BUF_SZ
 #define WLC_CNTRY_BUF_SZ        		4
+#endif
 
+#ifndef WLC_GET_MAGIC
 #define WLC_GET_MAGIC				0
 #define WLC_GET_RATE				12
 #define WLC_GET_INFRA				19
@@ -36,7 +43,12 @@
 #define WLC_GET_SSID				25
 #define WLC_GET_CHANNEL				29
 #define WLC_GET_PHYTYPE             		39
+#ifndef WLC_GET_PASSIVE
 #define WLC_GET_PASSIVE 			48
+#endif
+#ifndef WLC_GET_PASSIVE_SCAN
+#define WLC_GET_PASSIVE_SCAN 48
+#endif
 #define WLC_GET_COUNTRY				83
 #define WLC_GET_REVINFO				98
 #define WLC_GET_AP				117
@@ -50,7 +62,11 @@
 #define WLC_GET_VALID_CHANNELS			217
 #define WLC_GET_COUNTRY_LIST			261
 #define WLC_GET_VAR				262
+#define WLC_SCAN				50
+#define WLC_SCAN_RESULTS			51
+#endif
 
+#ifndef WLC_PHY_TYPE_A
 #define WLC_PHY_TYPE_A				0
 #define WLC_PHY_TYPE_B				1
 #define WLC_PHY_TYPE_G				2
@@ -58,32 +74,37 @@
 #define WLC_PHY_TYPE_LP				5
 #define WLC_PHY_TYPE_HT				7
 #define WLC_PHY_TYPE_AC				11
+#endif
 
+#ifndef WLC_BAND_5G
 #define WLC_BAND_5G				1
 #define WLC_BAND_2G				2
 #define WLC_BAND_ALL				3
+#endif
 
 
 struct wl_ether_addr {
 	uint8_t					octet[6];
 };
 
+#ifndef __wl_maclist_defined__
+#define __wl_maclist_defined__
 struct wl_maclist {
 	uint					count;
 	struct wl_ether_addr 	ea[1];
 };
+#endif
 
+#ifndef __wl_sta_rssi_defined__
+#define __wl_sta_rssi_defined__
 typedef struct wl_sta_rssi {
 	int						rssi;
 	char					mac[6];
 	uint16_t				foo;
 } wl_sta_rssi_t;
+#endif
 
-#define WL_NUMRATES     255 /* max # of rates in a rateset */
-typedef struct wl_rateset {
-    uint32_t  				count;          /* # rates in this set */
-    uint8_t   				rates[WL_NUMRATES]; /* rates in 500kbps units w/hi bit set if basic */
-} wl_rateset_t;
+/* wl_rateset defined in vendor headers */
 
 typedef struct wl_sta_info {
     uint16_t				ver;        /* version of this struct */
@@ -103,12 +124,20 @@ typedef struct wl_sta_info {
     uint32_t				rx_rate;    /* Rate of last successful rx frame */
 } wl_sta_info_t;
 
-typedef struct wlc_ssid {
-	uint32_t				ssid_len;
-	unsigned char			ssid[32];
-} wlc_ssid_t;
+/* ssid struct defined elsewhere */
+#ifndef WLC_GET_PASSIVE
+#define WLC_GET_PASSIVE 48
+#endif
+#endif
+
+#ifndef __packed
+#define __packed __attribute__((packed))
+#endif
 
 /* Linux network driver ioctl encoding */
+#ifndef _wlioctl_h_
+#ifndef __wl_ioctl_defined__
+#define __wl_ioctl_defined__
 typedef struct wl_ioctl {
 	uint32_t				cmd;	/* common ioctl definition */
 	void					*buf;	/* pointer to user buffer */
@@ -117,8 +146,11 @@ typedef struct wl_ioctl {
 	uint32_t				used;	/* bytes read or written (optional) */
 	uint32_t				needed;	/* bytes needed (optional) */
 } wl_ioctl_t;
+#endif
 
 /* Revision info */
+#ifndef __wlc_rev_info_defined__
+#define __wlc_rev_info_defined__
 typedef struct wlc_rev_info {
 	uint		vendorid;	/* PCI vendor id */
 	uint		deviceid;	/* device id of chip */
@@ -136,7 +168,11 @@ typedef struct wlc_rev_info {
 	uint		phyrev;		/* phy revision */
 	uint		anarev;		/* anacore rev */
 } wlc_rev_info_t;
+#endif
 
+#ifndef _wlioctl_h_
+#ifndef __wl_country_list_defined__
+#define __wl_country_list_defined__
 typedef struct wl_country_list {
 	uint32_t buflen;
 	uint32_t band_set;
@@ -144,6 +180,6 @@ typedef struct wl_country_list {
 	uint32_t count;
 	char country_abbrev[1];
 } wl_country_list_t;
-
-
+#endif
+#endif
 #endif

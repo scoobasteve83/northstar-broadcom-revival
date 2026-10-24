@@ -20,8 +20,12 @@
 
 #include <sys/types.h>
 #include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
 
 #include "iwinfo.h"
+#include "api/wext.h"
+#include "../../vendor/include/wlioctl.h"
 #include "api/broadcom.h"
 
 /*
@@ -125,6 +129,21 @@ static struct wl_maclist * wl_read_assoclist(const char *ifname)
 static int wl_probe(const char *ifname)
 {
 	int magic;
+	char path[128];
+
+	ifname = wl_resolve(ifname);
+
+	/* Only ever issue a Broadcom ioctl on an actual wl netdev. Other
+	 * drivers (pppoe, ethernet, ...) share SIOCDEVPRIVATE and may return
+	 * success while writing more than the 4 bytes we asked for, which
+	 * corrupts the caller's stack. */
+	if (strncmp(ifname, "wl", 2) != 0)
+		return 0;
+
+	snprintf(path, sizeof(path), "/sys/class/net/%s", ifname);
+	if (access(path, F_OK) != 0)
+		return 0;
+
 	return (!wl_ioctl(ifname, WLC_GET_MAGIC, &magic, sizeof(magic)) &&
 			(magic == WLC_IOCTL_MAGIC));
 }
@@ -137,7 +156,7 @@ static void wl_close(void)
 static int wl_get_mode(const char *ifname, int *buf)
 {
 	int ret = -1;
-	int ap, infra, passive;
+	int ap, infra, passive = 0;
 
 	if ((ret = wl_ioctl(ifname, WLC_GET_AP, &ap, sizeof(ap))))
 		return ret;
@@ -145,8 +164,7 @@ static int wl_get_mode(const char *ifname, int *buf)
 	if ((ret = wl_ioctl(ifname, WLC_GET_INFRA, &infra, sizeof(infra))))
 		return ret;
 
-	if ((ret = wl_ioctl(ifname, WLC_GET_PASSIVE, &passive, sizeof(passive))))
-		return ret;
+	{ int p = 0; wl_ioctl(ifname, 48, &p, sizeof(p)); passive = p; }
 
 	if (passive)
 		*buf = IWINFO_OPMODE_MONITOR;
@@ -163,10 +181,14 @@ static int wl_get_mode(const char *ifname, int *buf)
 static int wl_get_ssid(const char *ifname, char *buf)
 {
 	int ret = -1;
-	wlc_ssid_t ssid;
+	struct {
+		uint32_t SSID_len;
+		unsigned char SSID[32];
+	} ssid2;
 
-	if (!(ret = wl_ioctl(ifname, WLC_GET_SSID, &ssid, sizeof(ssid))))
-		memcpy(buf, ssid.ssid, ssid.ssid_len);
+	memset(&ssid2, 0, sizeof(ssid2));
+	if (!(ret = wl_ioctl(ifname, WLC_GET_SSID, &ssid2, sizeof(ssid2))))
+		memcpy(buf, ssid2.SSID, ssid2.SSID_len);
 
 	return ret;
 }
@@ -270,7 +292,30 @@ static int wl_get_center_chan2(const char *ifname, int *buf)
 
 static int wl_get_frequency(const char *ifname, int *buf)
 {
-	return wext_ops.frequency(ifname, buf);
+	int ch = 0;
+
+	ifname = wl_resolve(ifname);
+
+	if (wl_get_channel(ifname, &ch))
+		return -1;
+
+	if (ch == 14)
+		*buf = 2484;
+	else if (ch >= 1 && ch <= 13)
+		*buf = 2407 + ch * 5;
+	else if (ch >= 32 && ch <= 196)
+		*buf = 5000 + ch * 5;
+	else if (ch > 0)
+	{
+		if (ch <= 14)
+			*buf = (ch == 14) ? 2484 : (2407 + ch * 5);
+		else
+			*buf = 5000 + ch * 5;
+	}
+	else
+		return -1;
+
+	return 0;
 }
 
 static int wl_get_txpower(const char *ifname, int *buf)
@@ -537,7 +582,7 @@ static void wl_get_assoclist_cb(const char *ifname,
 {
 	wl_sta_info_t sta = { 0 };
 
-	if (!wl_iovar(ifname, "sta_info", e->mac, 6, &sta, sizeof(sta)) &&
+	if (!wl_iovar(ifname, "sta_info", (const char *)e->mac, 6, &sta, sizeof(sta)) &&
 		(sta.ver >= 2))
 	{
 		e->inactive     = sta.idle * 1000;
@@ -570,7 +615,7 @@ static int wl_get_assoclist(const char *ifname, char *buf, int *len)
 
 	wl_ioctl(ifname, WLC_GET_AP, &ap, sizeof(ap));
 	wl_ioctl(ifname, WLC_GET_INFRA, &infra, sizeof(infra));
-	wl_ioctl(ifname, WLC_GET_PASSIVE, &passive, sizeof(passive));
+	passive = 0;
 
 	if (wl_get_noise(ifname, &noise))
 		noise = 0;
@@ -654,8 +699,292 @@ static int wl_get_txpwrlist(const char *ifname, char *buf, int *len)
 
 static int wl_get_scanlist(const char *ifname, char *buf, int *len)
 {
+	unsigned char *sb = NULL;
+	wl_scan_results_t *res;
+	wl_bss_info_t *bi;
+	uint32_t i, bi_len;
+	struct iwinfo_scanlist_entry *e;
+	size_t entrylen = 0;
+	char cache[256];
+	struct stat st;
+	time_t now = time(NULL);
+
 	ifname = wl_resolve(ifname);
-	return wext_ops.scanlist(ifname, buf, len);
+	snprintf(cache, sizeof(cache), "/tmp/iwinfo_scan_%s.cache", ifname);
+
+	/* Check cache for rapid back-to-back calls */
+	if (stat(cache, &st) == 0 && (now - st.st_mtime) < 15)
+	{
+		FILE *f = fopen(cache, "rb");
+		if (f)
+		{
+			int c;
+			size_t got = 0;
+			while (got < IWINFO_BUFSIZE && (c = fgetc(f)) != EOF)
+				buf[got++] = c;
+			fclose(f);
+			if (got > 0)
+			{
+				*len = got;
+				return 0;
+			}
+		}
+	}
+
+	sb = malloc(WLC_IOCTL_MAXLEN);
+	if (!sb)
+		return -1;
+
+	/* Use cached results if the driver already has a populated list. */
+	memset(sb, 0, WLC_IOCTL_MAXLEN);
+	*(uint32_t *)sb = WLC_IOCTL_MAXLEN;
+	if (!wl_ioctl(ifname, WLC_SCAN_RESULTS, sb, WLC_IOCTL_MAXLEN) &&
+	    ((wl_scan_results_t *)sb)->count > 0)
+		goto have_results;
+
+	/* Trigger a scan */
+	{
+		wl_scan_params_t sc;
+		memset(&sc, 0, sizeof(sc));
+		sc.bss_type = 2;		/* DOT11_BSSTYPE_ANY */
+		sc.scan_type = 0;		/* default */
+		sc.nprobes = -1;
+		sc.active_time = 40;
+		sc.passive_time = 110;
+		sc.home_time = 45;
+		sc.channel_num = 0;		/* all channels */
+		wl_ioctl(ifname, WLC_SCAN, &sc, WL_SCAN_PARAMS_FIXED_SIZE);
+	}
+
+	/* Poll up to 5000ms every 250ms for scan results */
+	for (int wait = 0; wait < 20; wait++)	/* up to ~5000ms */
+	{
+		usleep(250000);
+		memset(sb, 0, WLC_IOCTL_MAXLEN);
+		*(uint32_t *)sb = WLC_IOCTL_MAXLEN;
+		int ret = wl_ioctl(ifname, WLC_SCAN_RESULTS, sb, WLC_IOCTL_MAXLEN);
+		if (ret == 0)
+		{
+			res = (wl_scan_results_t *)sb;
+			if (res->count > 0)
+				goto have_results;
+			/* If results buffer has data, might be partial */
+			if (res->buflen > WL_SCAN_RESULTS_FIXED_SIZE)
+				goto have_results;
+		}
+		/* If -EBUSY/EAGAIN, continue polling */
+	}
+
+	memset(sb, 0, WLC_IOCTL_MAXLEN);
+	*(uint32_t *)sb = WLC_IOCTL_MAXLEN;
+	if (wl_ioctl(ifname, WLC_SCAN_RESULTS, sb, WLC_IOCTL_MAXLEN))
+	{
+		free(sb);
+		*len = 0;
+		/* Try to use cache as last resort */
+		if (stat(cache, &st) == 0)
+		{
+			FILE *f = fopen(cache, "rb");
+			if (f)
+			{
+				int c;
+				size_t got = 0;
+				while (got < IWINFO_BUFSIZE && (c = fgetc(f)) != EOF)
+					buf[got++] = c;
+				fclose(f);
+				if (got > 0) { *len = got; return 0; }
+			}
+		}
+		return 0;
+	}
+
+have_results:
+	res = (wl_scan_results_t *)sb;
+	if (res->version != WL_BSS_INFO_VERSION && res->version != LEGACY2_WL_BSS_INFO_VERSION)
+	{
+		/* try anyway */
+	}
+
+	bi = res->bss_info;
+	for (i = 0; i < res->count; i++)
+	{
+		if ((void *)bi + bi->length > (void *)sb + res->buflen)
+			break;
+
+		if ((entrylen + sizeof(struct iwinfo_scanlist_entry)) > IWINFO_BUFSIZE)
+			break;
+
+		e = (struct iwinfo_scanlist_entry *)(buf + entrylen);
+		memset(e, 0, sizeof(struct iwinfo_scanlist_entry));
+
+		memcpy(e->mac, bi->BSSID.octet, 6);
+		memcpy(e->ssid, bi->SSID, bi->SSID_len < IWINFO_ESSID_MAX_SIZE ? bi->SSID_len : IWINFO_ESSID_MAX_SIZE);
+		e->ssid[IWINFO_ESSID_MAX_SIZE] = '\0';
+
+		e->mode = IWINFO_OPMODE_MASTER;
+
+		{
+			uint16_t chanspec = 0;
+#if defined(WL_BSS_INFO_VERSION)
+			if (bi->version >= 108)
+				chanspec = bi->chanspec;
+#endif
+			int channel = chanspec & 0x00ff;
+			int bw = chanspec & 0x3800;
+			int ctl_sb = (chanspec & 0x0700) >> 8;
+
+			if (bw == 0x1800) /* 40 */
+				channel = (ctl_sb & 1) ? channel + 2 : channel - 2;
+			else if (bw == 0x2000) /* 80 */
+			{
+				if (ctl_sb == 0) channel -= 6;
+				else if (ctl_sb == 1) channel -= 2;
+				else if (ctl_sb == 2) channel += 2;
+				else if (ctl_sb == 3) channel += 6;
+			}
+			else if (bw == 0x2800) /* 160 */
+			{
+				if (ctl_sb == 0) channel -= 14;
+				else if (ctl_sb == 1) channel -= 10;
+				else if (ctl_sb == 2) channel -= 6;
+				else if (ctl_sb == 3) channel -= 2;
+				else if (ctl_sb == 4) channel += 2;
+				else if (ctl_sb == 5) channel += 6;
+				else if (ctl_sb == 6) channel += 10;
+				else channel += 14;
+			}
+
+			if (channel == 0)
+				channel = bi->ctl_ch;
+			e->channel = (uint8_t)channel;
+			if (channel <= 14)
+			{
+				e->band = IWINFO_BAND_24;
+				e->mhz = (channel == 14) ? 2484 : (uint32_t)(2407 + channel * 5);
+			}
+			else
+			{
+				e->band = IWINFO_BAND_5;
+				e->mhz = (uint32_t)(5000 + channel * 5);
+			}
+
+			e->ht_chan_info.primary_chan = e->channel;
+			if (bw == 0x1800)
+			{
+				e->ht_chan_info.chan_width = 1;
+				if (ctl_sb & 1)
+					e->ht_chan_info.secondary_chan_off = 1;
+				else
+					e->ht_chan_info.secondary_chan_off = 3;
+			}
+			else if (bw == 0x2000)
+			{
+				e->vht_chan_info.chan_width = 1;
+				e->vht_chan_info.center_chan_1 = (uint8_t)(chanspec & 0x00ff);
+			}
+			else if (bw == 0x2800)
+			{
+				e->vht_chan_info.chan_width = 2;
+				e->vht_chan_info.center_chan_1 = (uint8_t)(chanspec & 0x00ff);
+			}
+			else
+			{
+				e->ht_chan_info.chan_width = 0;
+				e->ht_chan_info.secondary_chan_off = 0;
+			}
+		}
+
+		e->signal = (uint8_t)(bi->RSSI < 0 ? (bi->RSSI & 0xff) : (uint8_t)(-bi->RSSI));
+		if ((int8_t)(e->signal) == 0 && bi->RSSI < 0)
+			e->signal = (uint8_t)(-bi->RSSI);
+		if (bi->RSSI >= -50) e->quality = 100;
+		else if (bi->RSSI <= -100) e->quality = 0;
+		else e->quality = (uint8_t)(2 * (bi->RSSI + 100));
+		e->quality_max = 70;
+
+		/* Parse IEs for WPA/RSN */
+		if (bi->ie_length > 0 && bi->ie_offset > 0)
+		{
+			uint8_t *ie = (uint8_t *)bi + bi->ie_offset;
+			uint8_t *end = ie + bi->ie_length;
+			while (ie + 2 < end)
+			{
+				uint8_t id = ie[0];
+				uint8_t len_ie = ie[1];
+				if (ie + 2 + len_ie > end)
+					break;
+				if (id == 48 && len_ie >= 8) /* RSN */
+				{
+					uint8_t *rsn = ie + 2;
+					e->crypto.enabled = 1;
+					e->crypto.wpa_version = 2;
+					if (len_ie >= 16)
+					{
+						uint16_t pc = rsn[8] | (rsn[9] << 8);
+						uint8_t *p = rsn + 10;
+						int j;
+						for (j = 0; j < pc && p + 4 <= rsn + len_ie; j++)
+						{
+							if (p[3] == 0x04) e->crypto.pair_ciphers |= IWINFO_CIPHER_CCMP;
+							else if (p[3] == 0x02) e->crypto.pair_ciphers |= IWINFO_CIPHER_TKIP;
+							p += 4;
+						}
+						p += 2; /* group cipher count skip */
+						p += 4; /* group cipher */
+						if (p + 2 <= rsn + len_ie)
+						{
+							uint16_t akm = p[0] | (p[1] << 8);
+							p += 2;
+							for (j = 0; j < akm && p + 4 <= rsn + len_ie; j++)
+							{
+								if (p[3] == 0x02) { e->crypto.auth_suites |= IWINFO_KMGMT_PSK; e->crypto.wpa_version = 2; }
+								else if (p[3] == 0x01) { e->crypto.auth_suites |= IWINFO_KMGMT_8021x; e->crypto.wpa_version = 2; }
+								else if (p[3] == 0x08) { e->crypto.auth_suites |= IWINFO_KMGMT_SAE; e->crypto.wpa_version = 3; }
+								p += 4;
+							}
+						}
+					}
+					e->crypto.group_ciphers = e->crypto.pair_ciphers ? e->crypto.pair_ciphers : IWINFO_CIPHER_CCMP;
+				}
+				else if (id == 221 && len_ie >= 8 && ie[2] == 0x00 && ie[3] == 0x50 && ie[4] == 0xf2 && ie[5] == 0x01) /* WPA */
+				{
+					e->crypto.enabled = 1;
+					e->crypto.wpa_version = 1;
+					e->crypto.group_ciphers |= IWINFO_CIPHER_TKIP;
+					e->crypto.pair_ciphers |= IWINFO_CIPHER_TKIP | IWINFO_CIPHER_CCMP;
+					e->crypto.auth_suites |= IWINFO_KMGMT_PSK;
+				}
+				ie += 2 + len_ie;
+			}
+		}
+
+		if (e->crypto.enabled == 0 && (bi->capability & 0x0010))
+		{
+			/* WEP */
+			e->crypto.enabled = 1;
+			e->crypto.auth_algs |= IWINFO_AUTH_OPEN;
+			e->crypto.pair_ciphers |= IWINFO_CIPHER_WEP104;
+			e->crypto.group_ciphers |= IWINFO_CIPHER_WEP104;
+		}
+
+		entrylen += sizeof(struct iwinfo_scanlist_entry);
+		bi_len = bi->length;
+		if (bi_len < sizeof(wl_bss_info_t))
+			bi_len = sizeof(wl_bss_info_t);
+		bi = (wl_bss_info_t *)((uint8_t *)bi + bi_len);
+	}
+
+	*len = entrylen;
+	{
+		FILE *f = fopen(cache, "wb");
+		if (f)
+		{
+			fwrite(buf, 1, entrylen, f);
+			fclose(f);
+		}
+	}
+	free(sb);
+	return 0;
 }
 
 static int wl_get_freqlist(const char *ifname, char *buf, int *len)

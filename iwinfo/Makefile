@@ -17,7 +17,7 @@ SOVERSION  = 20230701
 BACKENDS   = wl wext
 
 IWINFO_CFLAGS = $(CFLAGS) -Wall -std=gnu99 -fstrict-aliasing \
-                -ffunction-sections -fdata-sections -Iinclude
+                -ffunction-sections -fdata-sections -Iinclude -I../vendor/include -I../vendor/libshared/include -I../vendor/libshared/bcmwifi/include -I../vendor/common-include
 IWINFO_OBJ    = iwinfo_utils.o iwinfo_lib.o
 
 ifneq ($(filter wl wext madwifi,$(BACKENDS)),)

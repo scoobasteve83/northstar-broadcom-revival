@@ -327,10 +327,14 @@ bcw_radio_apply() {
 	_vifs=""
 	_pk=0
 	_idx=0
+	_has_ap=0
+	_has_sta=0
 	while :; do
 		eval "_sec=\${IFACE_${_idx}_SECTION:-}"
 		[ -n "$_sec" ] || break
 		eval "_mode=\${IFACE_${_idx}_MODE:-ap}"
+		[ "$_mode" = "ap" ] && _has_ap=1
+		[ "$_mode" = "sta" ] && _has_sta=1
 		eval "_ssid=\${IFACE_${_idx}_SSID:-}"
 		eval "_enc=\${IFACE_${_idx}_ENC:-none}"
 		eval "_key=\${IFACE_${_idx}_KEY:-}"
@@ -339,7 +343,7 @@ bcw_radio_apply() {
 		eval "_maxassoc=\${IFACE_${_idx}_MAXASSOC:-0}"
 		eval "_macaddr=\${IFACE_${_idx}_MACADDR:-}"
 
-		if [ "$_mode" != ap ]; then
+		if [ "$_mode" != ap ] && [ "$_mode" != sta ]; then
 			logger -t broadcom-wl "mode '$_mode' not supported on $_ifname; skipping $_sec"
 			_idx=$((_idx + 1))
 			continue
@@ -355,26 +359,44 @@ bcw_radio_apply() {
 			_vifs="$_vifs $_vif"
 		fi
 
+		eval "_bssid=\${IFACE_${_idx}_BSSID:-}"
+
 		bcw_nvset "${_prefix}ifname" "$_ifsec"
 		bcw_nvset "${_prefix}ssid" "$_ssid"
-		bcw_nvset "${_prefix}mode" "ap"
-		bcw_nvset "${_prefix}closed" "$_hidden"
-		bcw_nvset "${_prefix}ap_isolate" "$_isolate"
+		if [ "$_mode" = "sta" ]; then
+			bcw_nvset "${_prefix}mode" "sta"
+			[ -n "$_bssid" ] && bcw_nvset "${_prefix}bssid" "$_bssid"
+		else
+			bcw_nvset "${_prefix}mode" "ap"
+			bcw_nvset "${_prefix}closed" "$_hidden"
+			bcw_nvset "${_prefix}ap_isolate" "$_isolate"
+			[ "$_maxassoc" != 0 ] && bcw_nvset "${_prefix}maxassoc" "$_maxassoc"
+		fi
 		bcw_nvset "${_prefix}bss_enabled" 1
-		[ "$_maxassoc" != 0 ] && bcw_nvset "${_prefix}maxassoc" "$_maxassoc"
 		[ -n "$_macaddr" ] && bcw_nvset "${_prefix}hwaddr" "$_macaddr"
 
-		# Virtual BSS share the primary's akm/crypto/psk via their own
-		# prefix; wlconf reads the per-prefix copy.
-		if [ "$_pk" = 0 ]; then
+		if [ "$_mode" = "sta" ]; then
 			bcw_apply_encryption "$_unit" "$_enc" "$_key" || return 1
 		else
-			bcw_apply_encryption "$_unit.$_pk" "$_enc" "$_key" || return 1
+			if [ "$_pk" = 0 ]; then
+				bcw_apply_encryption "$_unit" "$_enc" "$_key" || return 1
+			else
+				bcw_apply_encryption "$_unit.$_pk" "$_enc" "$_key" || return 1
+			fi
 		fi
 
 		_pk=$((_pk + 1))
 		_idx=$((_idx + 1))
 	done
+
+	done
+
+	# Enable apsta if both AP and STA are present on the same radio
+	if [ "$_has_sta" = 1 ] && [ "$_has_ap" = 1 ]; then
+		bcw_nvset "wl${_unit}_apsta" 1
+	else
+		bcw_nvset "wl${_unit}_apsta" 0
+	fi
 
 	# Hand the list of virtual BSS to wlconf. Empty means "primary only".
 	bcw_nvset "wl${_unit}_vifs" "$(echo $_vifs)"

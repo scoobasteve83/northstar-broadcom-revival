@@ -151,7 +151,7 @@ function write_spec(radio, unit, config, interfaces) {
 	let idx = 0;
 	for (let k, v in interfaces) {
 		let cfg = v.config;
-		if (cfg.mode != 'ap')
+		if (cfg.mode != 'ap' && cfg.mode != 'sta')
 			continue;
 		// The schema aliases were already expanded by validate() below.
 		spec = [
@@ -165,6 +165,7 @@ function write_spec(radio, unit, config, interfaces) {
 			[ `IFACE_${idx}_ISOLATE`, cfg.ap_isolate ? '1' : '0' ],
 			[ `IFACE_${idx}_MAXASSOC`, cfg.max_num_sta ?? 0 ],
 			[ `IFACE_${idx}_MACADDR`, cfg.macaddr ?? '' ],
+			[ `IFACE_${idx}_BSSID`, cfg.bssid ?? '' ],
 		];
 		idx++;
 	}
@@ -215,54 +216,62 @@ function setup() {
 	}
 	let unit = substr(ifname, 2);
 
-	// Collect the AP interfaces and normalise them the same way mac80211 does.
+	// Collect the interfaces.
 	let ap_ifaces = 0;
+	let sta_ifaces = 0;
 	for (let k, v in data.interfaces) {
-		if (v.config.mode == 'ap')
+		let mode = v.config.mode;
+		if (mode == 'ap')
 			validate('iface', v.config);
-		else if (v.config.mode != null)
-			log(`${radio}: mode '${v.config.mode}' not supported; interface not configured`);
+		else if (mode == 'sta') {
+			// Allow client/sta mode
+		} else if (mode != null)
+			log(`${radio}: mode '${mode}' not supported; interface not configured`);
 		let cfg = v.config;
 		if (cfg.mode == 'ap')
 			ap_ifaces++;
+		else if (cfg.mode == 'sta')
+			sta_ifaces++;
 	}
 
-	if (ap_ifaces == 0) {
-		log(`${radio}: no AP interface configured`);
+	if (ap_ifaces == 0 && sta_ifaces == 0) {
+		log(`${radio}: no AP/STA interface configured`);
 		return 0;
 	}
 
 	let spec = write_spec(radio, unit, config, data.interfaces);
 
-	log(`configuring ${ifname} (${radio}, band ${band}, ${ap_ifaces} BSS)`);
+	log(`configuring ${ifname} (${radio}, band ${band}, ap:${ap_ifaces} sta:${sta_ifaces})`);
 	if (run(`/usr/sbin/broadcom-wl-ctl apply ${spec}`) != 0) {
 		netifd.setup_failed(`${radio}: unsupported configuration`);
 		return 1;
 	}
 
-	// Tell netifd which OS interface each UCI section maps to. The primary
-	// AP is wl<unit>; additional AP BSS are wl<unit>.<n>, created by the
-	// driver when wlconf runs, so the names reported here are the real ones.
+	// Tell netifd which OS interface each UCI section maps to.
 	let pk = 0;
 	for (let k, v in data.interfaces) {
-		if (v.config.mode != 'ap')
-			continue;
-		let vif = (pk == 0) ? ifname : `${ifname}.${pk}`;
-		netifd.set_vif(k, vif);
-		pk++;
+		if (v.config.mode == 'ap') {
+			let vif = (pk == 0) ? ifname : `${ifname}.${pk}`;
+			netifd.set_vif(k, vif);
+			pk++;
+		} else if (v.config.mode == 'sta') {
+			// For client mode, use the primary interface
+			netifd.set_vif(k, ifname);
+		}
 	}
 
 	if (run(`/usr/sbin/broadcom-wl-ctl up ${unit}`) != 0) {
-		// wlconf logs each rejected ioctl but still exits 0; a non-zero
-		// status here means it could not be run at all.
 		netifd.setup_failed(`${radio}: wlconf failed`);
 		return 1;
 	}
 
-	// WPA needs a bridge, and needs to know which one (see common.sh).
+	// WPA needs a bridge - for AP use its bridge, for STA use wwan/network bridge
 	let bridge = 'br-lan';
 	for (let k, v in data.interfaces)
 		if (v.config.mode == 'ap') {
+			bridge = iface_bridge(v.config);
+			break;
+		} else if (v.config.mode == 'sta') {
 			bridge = iface_bridge(v.config);
 			break;
 		}
