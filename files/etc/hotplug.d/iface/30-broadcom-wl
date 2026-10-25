@@ -36,8 +36,7 @@ ifdown)
 	# (PPPoE flapping) must leave nas and eapd running.
 	if [ "br-$INTERFACE" = "$_lan_bridge" ] || \
 	   [ "$INTERFACE" = "${_lan_bridge#br-}" ]; then
-		bcw_security_stop
-		rm -f "$BCW_RUNDIR/daemons.state"
+		/usr/sbin/broadcom-wl-ctl security-stop
 	fi
 	;;
 esac

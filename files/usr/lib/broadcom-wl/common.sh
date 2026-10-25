@@ -25,6 +25,41 @@
 NVRAM_DIR="${NVRAM_DIR:-/firmadyne/libnvram}"
 NVRAM_OVERRIDE_DIR="${NVRAM_OVERRIDE_DIR:-/firmadyne/libnvram.override}"
 BCW_RUNDIR="${BCW_RUNDIR:-/var/run/broadcom-wl}"
+BCW_LOCK="${BCW_LOCK:-$BCW_RUNDIR/lock}"
+BCW_LOCK_TIMEOUT="${BCW_LOCK_TIMEOUT:-30}"
+
+bcw_lock() {
+	[ "${_BCW_LOCKED:-0}" = 1 ] && return 0
+	mkdir -p "$BCW_RUNDIR" || return 1
+	_i=0
+	_empty=0
+	while ! mkdir "$BCW_LOCK" 2>/dev/null; do
+		_pid="$(cat "$BCW_LOCK/pid" 2>/dev/null)"
+		if [ -n "$_pid" ] && ! kill -0 "$_pid" 2>/dev/null; then
+			rm -rf "$BCW_LOCK"
+			continue
+		fi
+		if [ -z "$_pid" ]; then
+			_empty=$((_empty + 1))
+			[ "$_empty" -ge 3 ] && rm -rf "$BCW_LOCK"
+		fi
+		if [ "$_i" -ge "$BCW_LOCK_TIMEOUT" ]; then
+			logger -t broadcom-wl "timed out waiting for lock (holder ${_pid:-unknown})"
+			return 1
+		fi
+		sleep 1
+		_i=$((_i + 1))
+	done
+	printf '%s\n' "$$" > "$BCW_LOCK/pid"
+	_BCW_LOCKED=1
+	return 0
+}
+
+bcw_unlock() {
+	[ "${_BCW_LOCKED:-0}" = 1 ] || return 0
+	rm -rf "$BCW_LOCK"
+	_BCW_LOCKED=0
+}
 
 # Refresh the intelligent front-panel LEDs (see /usr/sbin/broadcom-wl-leds).
 # Fire-and-forget so radio bring-up never waits on the LED pass, and silent if
@@ -283,6 +318,7 @@ bcw_radio_apply() {
 	[ -r "$_spec" ] || return 1
 	# shellcheck disable=SC1090
 	. "$_spec"
+	bcw_security_invalidate
 
 	# UNIT is authoritative when the caller supplied it (the netifd handler
 	# resolves band -> wl<N> and puts it in the spec). Fall back to resolving
@@ -426,6 +462,7 @@ bcw_radio_apply() {
 bcw_radio_up() {
 	_unit="$1"
 	_ifname="$(bcw_unit_to_ifname "$_unit")"
+	bcw_security_invalidate
 	wlconf "$_ifname" up
 	wlconf "$_ifname" start
 	# WLC_UP brings the radio up but leaves the netdev administratively down.
@@ -447,12 +484,15 @@ bcw_radio_up() {
 			;;
 		esac
 	done
+	bcw_sync_wl_hwaddrs
+	bcw_sync_bridge_hwaddrs
 	bcw_leds apply
 }
 
 bcw_radio_down() {
 	_unit="$1"
 	_ifname="$(bcw_unit_to_ifname "$_unit")"
+	bcw_security_invalidate
 	wlconf "$_ifname" down
 }
 
@@ -485,6 +525,64 @@ bcw_all_wl_netdevs() {
 	for _n in /sys/class/net/wl[0-9]*; do
 		[ -e "$_n" ] || continue
 		basename "$_n"
+	done
+}
+
+bcw_wl_netdev_state() {
+	for _if in $(bcw_all_wl_netdevs); do
+		_idx="$(cat "/sys/class/net/$_if/ifindex" 2>/dev/null)"
+		_mac="$(wl -i "$_if" cur_etheraddr 2>/dev/null | tr 'A-F' 'a-f')"
+		[ -n "$_mac" ] || _mac="$(cat "/sys/class/net/$_if/address" 2>/dev/null)"
+		printf '%s %s %s\n' "$_if" "$_idx" "$_mac"
+	done
+}
+
+bcw_security_invalidate() {
+	rm -f "$BCW_RUNDIR/daemons.state" "$BCW_RUNDIR/daemons.netdevs"
+}
+
+bcw_sync_wl_hwaddrs() {
+	for _if in $(echo $(bcw_all_wl_netdevs) $(bcw_ap_bridge_map | awk 'NF {print $2}')); do
+		_v="$(bcw_nvget "${_if}_hwaddr")"
+		[ -n "$_v" ] || _v="$(cat "$NVRAM_OVERRIDE_DIR/${_if}_hwaddr" 2>/dev/null)"
+		[ -n "$_v" ] || continue
+		bcw_nvset "${_if}_hwaddr" "$_v"
+	done
+}
+
+# eapd's PF_PACKET socket is bound to the bridge, and the bridge only passes
+# unicast EAPOL addressed to its own MAC. netifd creates a bridge with the
+# first port's netdev MAC, but a virtual BSS's BSSID (wl -i wl0.1
+# cur_etheraddr) is not that netdev MAC. If br-vpn is left at ...:b5 while
+# wl0.1 beacons as ...:b6, every EAPOL to ...:b6 is dropped by the bridge and
+# the client never gets msg1. Align single-WPA bridges to their BSSID; a bridge
+# carrying several WPA BSSIDs cannot match all of them, so make that bridge
+# promiscuous instead.
+bcw_sync_bridge_hwaddrs() {
+	_bs_map="$(bcw_ap_bridge_map)"
+	for _bs_br in $(printf '%s\n' "$_bs_map" | awk 'NF {print $1}' | awk '!seen[$0]++'); do
+		[ -d "/sys/class/net/$_bs_br" ] || continue
+		_bs_wpa=0
+		_bs_bssid=""
+		for _bs_dev in $(printf '%s\n' "$_bs_map" | awk -v b="$_bs_br" '$1==b {print $2}'); do
+			[ -d "/sys/class/net/$_bs_dev" ] || continue
+			[ -n "$(bcw_nvget "${_bs_dev}_akm")" ] || continue
+			_bs_wpa=$((_bs_wpa + 1))
+			_bs_bssid="$(wl -i "$_bs_dev" cur_etheraddr 2>/dev/null | \
+				awk '{print $NF}' | tr 'A-F' 'a-f')"
+		done
+		[ "$_bs_wpa" -gt 0 ] || continue
+		if [ "$_bs_wpa" -eq 1 ] && [ -n "$_bs_bssid" ]; then
+			_bs_cur="$(cat "/sys/class/net/$_bs_br/address" 2>/dev/null | tr 'A-F' 'a-f')"
+			[ "$_bs_cur" = "$_bs_bssid" ] && continue
+			if ip link set dev "$_bs_br" address "$_bs_bssid" 2>/dev/null; then
+				logger -t broadcom-wl "aligned $_bs_br MAC to $_bs_bssid for EAPOL"
+			else
+				logger -t broadcom-wl "failed to align $_bs_br MAC to $_bs_bssid"
+			fi
+		else
+			ip link set dev "$_bs_br" promisc on 2>/dev/null
+		fi
 	done
 }
 
@@ -590,6 +688,7 @@ bcw_security_nvram() {
 	bcw_nvset "wl_ifnames" "$(echo $_all)"
 	bcw_nvset "wl_vifs" "$(echo $_vifs)"
 	bcw_nvset "wl_vifnames" "$(echo $_vifs)"
+	bcw_sync_wl_hwaddrs
 }
 
 # Any AP radio carrying WPA? (Open networks need neither daemon.)
@@ -619,21 +718,31 @@ bcw_ensure_ap_bridges() {
 	return 0
 }
 
-bcw_security_start() {
-	_bridge="${1:-br-lan}"
+bcw_eapd_ready() {
+	_eapd_pid="$(pidof eapd 2>/dev/null | awk '{print $1}')"
+	[ -n "$_eapd_pid" ] || return 1
+	for _b in "$_bridge" $(bcw_ap_bridge_map | awk 'NF {print $1}'); do
+		[ -n "$_b" ] || continue
+		_idx="$(cat "/sys/class/net/$_b/ifindex" 2>/dev/null)"
+		[ -n "$_idx" ] || continue
+		awk -v idx="$_idx" '$4 == "886c" && $5 == idx { f = 1 } END { exit(f ? 0 : 1) }' \
+			/proc/net/packet 2>/dev/null || return 1
+	done
+	return 0
+}
 
-	bcw_security_nvram "$_bridge"
-	bcw_ensure_ap_bridges
+bcw_wait_eapd() {
+	_i=0
+	while [ "$_i" -lt 10 ]; do
+		bcw_eapd_ready && return 0
+		sleep 1
+		_i=$((_i + 1))
+	done
+	return 1
+}
 
-	if ! bcw_any_wpa; then
-		bcw_security_stop
-		return 0
-	fi
-
-	# eapd first (nas's only receive path is eapd's relay), then nas. Both
-	# daemonise after initialising, so a non-zero exit is a real failure.
-	# If eapd is already running but its -nas list predates a virtual BSS,
-	# restart the pair so the new netdev is actually served.
+bcw_start_pair() {
+	_bridge="$1"
 	_eapd_stale=0
 	if pidof eapd >/dev/null 2>&1; then
 		_eapd_pid="$(pidof eapd | awk '{print $1}')"
@@ -644,21 +753,70 @@ bcw_security_start() {
 			*) _eapd_stale=1 ;;
 			esac
 		done
-		[ "$_eapd_stale" = 1 ] && bcw_security_stop
+		[ -s "$BCW_RUNDIR/daemons.state" ] || _eapd_stale=1
+		[ -s "$BCW_RUNDIR/daemons.netdevs" ] || _eapd_stale=1
+		[ "$(bcw_wl_netdev_state)" = "$(cat "$BCW_RUNDIR/daemons.netdevs" 2>/dev/null)" ] || _eapd_stale=1
+		if ! pidof nas >/dev/null 2>&1; then
+			_eapd_stale=1
+		else
+			_nas_pid="$(pidof nas | awk '{print $1}')"
+			_eapd_start="$(awk '{print $22}' "/proc/$_eapd_pid/stat" 2>/dev/null)"
+			_nas_start="$(awk '{print $22}' "/proc/$_nas_pid/stat" 2>/dev/null)"
+			if [ -n "$_eapd_start" ] && [ -n "$_nas_start" ] && \
+			   [ "$_nas_start" -lt "$_eapd_start" ]; then
+				_eapd_stale=1
+			fi
+		fi
 	fi
+	if ! pidof eapd >/dev/null 2>&1 && pidof nas >/dev/null 2>&1; then
+		_eapd_stale=1
+	fi
+	[ "$_eapd_stale" = 1 ] && bcw_security_stop
+
 	if ! pidof eapd >/dev/null 2>&1; then
 		start-stop-daemon -S -x /usr/sbin/eapd -b -- -nas $(bcw_all_wl_netdevs) \
 			>>"$BCW_RUNDIR/eapd.log" 2>&1
+	fi
+	if ! bcw_wait_eapd; then
+		logger -t broadcom-wl "eapd did not become ready on $_bridge; not starting nas"
+		return 1
 	fi
 	if ! pidof nas >/dev/null 2>&1; then
 		start-stop-daemon -S -x /usr/sbin/nas -b -- \
 			>>"$BCW_RUNDIR/nas.log" 2>&1
 	fi
+	_i=0
+	while [ "$_i" -lt 5 ]; do
+		pidof nas >/dev/null 2>&1 && break
+		sleep 1
+		_i=$((_i + 1))
+	done
+	if ! pidof nas >/dev/null 2>&1; then
+		logger -t broadcom-wl "nas did not start on $_bridge"
+		return 1
+	fi
 
-	# Remember what eapd is bound *to*, so a later ensure pass can tell a
-	# healthy daemon from one whose packet socket went stale (bridge
-	# replaced, hence a new ifindex, or lan_ifname rewritten underneath it).
 	bcw_daemon_mark "$_bridge"
+	return 0
+}
+
+bcw_security_start() {
+	_bridge="${1:-br-lan}"
+
+	bcw_security_nvram "$_bridge"
+	bcw_ensure_ap_bridges
+	bcw_sync_bridge_hwaddrs
+
+	if ! bcw_any_wpa; then
+		bcw_security_stop
+		return 0
+	fi
+
+	# eapd first (nas's only receive path is eapd's relay), then nas. Both
+	# daemonise after initialising, so a non-zero exit is a real failure.
+	# If eapd is already running but its -nas list predates a virtual BSS,
+	# restart the pair so the new netdev is actually served.
+	bcw_start_pair "$_bridge" || return 1
 
 	bcw_leds apply
 }
@@ -682,6 +840,7 @@ bcw_security_stop() {
 	done
 	# One that outlived the grace period only delays the restart: insist.
 	for _p in $(pidof nas) $(pidof eapd); do kill -9 "$_p" 2>/dev/null; done
+	bcw_security_invalidate
 	return 0
 }
 
@@ -808,6 +967,7 @@ bcw_daemon_mark() {
 		_idx="$(cat "/sys/class/net/$_b/ifindex" 2>/dev/null)"
 		printf '%s %s\n' "$_b" "$_idx" >> "$BCW_RUNDIR/daemons.state"
 	done
+	bcw_wl_netdev_state > "$BCW_RUNDIR/daemons.netdevs"
 }
 
 # Full repair pass for one interface event: MAC hygiene, NVRAM identity, radio
@@ -836,6 +996,12 @@ bcw_security_ensure() {
 		[ -n "$_cur" ] || continue
 		grep -qxF "$_b $_cur" "$BCW_RUNDIR/daemons.state" 2>/dev/null || _stale=1
 	done
+	[ -s "$BCW_RUNDIR/daemons.state" ] || _stale=1
+	[ -s "$BCW_RUNDIR/daemons.netdevs" ] || _stale=1
+	[ "$(bcw_wl_netdev_state)" = "$(cat "$BCW_RUNDIR/daemons.netdevs" 2>/dev/null)" ] || _stale=1
+	if [ -n "$(pidof eapd 2>/dev/null)" ] && ! pidof nas >/dev/null 2>&1; then
+		_stale=1
+	fi
 	if [ -n "$(pidof eapd 2>/dev/null)" ] && [ "$_stale" = 1 ]; then
 		logger -t broadcom-wl \
 			"eapd binding changed (${_state:-nothing}); restarting eapd+nas"
@@ -1019,6 +1185,13 @@ bcw_radio_config_repair() {
 # ---------------------------------------------------------------------------
 
 bcw_main() {
+	case "$1" in
+	apply|up|down|security-start|security-stop|net-repair|mac-guard|seed|config-repair)
+		bcw_lock || return 1
+		trap 'bcw_unlock' EXIT INT TERM HUP
+		;;
+	esac
+
 	case "$1" in
 	apply)   bcw_radio_apply "$2" ;;
 	up)      bcw_radio_up "$2" ;;
