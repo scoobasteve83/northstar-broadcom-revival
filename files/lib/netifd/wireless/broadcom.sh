@@ -83,7 +83,7 @@ function shq(v) {
 // common.sh owns the detection (it reads the chip id from sysfs); ask it rather
 // than guessing here, so LuCI's band -> radio mapping stays correct.
 function resolve_ifname(band) {
-	let f = `${RUNDIR}/.ifname`;
+	let f = `${RUNDIR}/.ifname.${band}`;
 	system(`/usr/sbin/broadcom-wl-ctl ifname ${band} > ${f} 2>/dev/null`);
 	let s = fs.readfile(f);
 	return s ? split(s, '\n')[0] : '';
@@ -247,6 +247,11 @@ function setup() {
 		return 1;
 	}
 
+	if (run(`/usr/sbin/broadcom-wl-ctl up ${unit}`) != 0) {
+		netifd.setup_failed(`${radio}: wlconf failed`);
+		return 1;
+	}
+
 	// Tell netifd which OS interface each UCI section maps to.
 	let pk = 0;
 	for (let k, v in data.interfaces) {
@@ -258,11 +263,6 @@ function setup() {
 			// For client mode, use the primary interface
 			netifd.set_vif(k, ifname);
 		}
-	}
-
-	if (run(`/usr/sbin/broadcom-wl-ctl up ${unit}`) != 0) {
-		netifd.setup_failed(`${radio}: wlconf failed`);
-		return 1;
 	}
 
 	// WPA needs a bridge - for AP use its bridge, for STA use wwan/network bridge

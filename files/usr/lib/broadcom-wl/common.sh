@@ -211,7 +211,13 @@ bcw_first_channel() {
 #   wl<N>_auth    1 makes eapd skip the interface (shared-key 802.11 auth)
 
 bcw_apply_encryption() {
+	local _unit _enc _key _akm _crypto _wep _auth _auth_mode _radius
 	_unit="$1"; _enc="$2"; _key="$3"
+	# Older handler versions clobbered the radio unit here and left a stale
+	# per-VIF list (wl0.1_vifs) behind. Only wl<N>_vifs is valid for wlconf.
+	case "$_unit" in
+	*.*) rm -f "$NVRAM_DIR/wl${_unit}_vifs" "$NVRAM_OVERRIDE_DIR/wl${_unit}_vifs" ;;
+	esac
 	_akm=""; _crypto="aes"; _wep="disabled"; _auth=0; _auth_mode="none" _radius=0
 
 	case "$_enc" in
@@ -289,6 +295,11 @@ bcw_radio_apply() {
 		_ifname="$(bcw_unit_to_ifname "$_unit")"
 	fi
 
+	# Remove stale per-VIF lists left by older handler versions. wlconf only
+	# understands wl<N>_vifs; a leftover wl<N>.<k>_vifs is never read and makes
+	# the radio look like it still owns a virtual BSS.
+	rm -f "$NVRAM_DIR/wl${_unit}."*"_vifs" "$NVRAM_OVERRIDE_DIR/wl${_unit}."*"_vifs"
+
 	# Static per-radio identity. phytype=v (11AC) is what both radios report;
 	# nband is what wlconf uses to pick the band for an 11N/11AC phytype.
 	bcw_nvset "wl${_unit}_phytype" "v"
@@ -324,6 +335,10 @@ bcw_radio_apply() {
 	bcw_nvset "wl${_unit}_mrate" 0
 
 	# Interfaces. Primary first, then virtual BSS.
+	for _bf in "$NVRAM_DIR/wl${_unit}."*"_bss_enabled"; do
+		[ -e "$_bf" ] || continue
+		bcw_nvset "$(basename "$_bf")" 0
+	done
 	_vifs=""
 	_pk=0
 	_idx=0
@@ -389,8 +404,6 @@ bcw_radio_apply() {
 		_idx=$((_idx + 1))
 	done
 
-	done
-
 	# Enable apsta if both AP and STA are present on the same radio
 	if [ "$_has_sta" = 1 ] && [ "$_has_ap" = 1 ]; then
 		bcw_nvset "wl${_unit}_apsta" 1
@@ -420,6 +433,20 @@ bcw_radio_up() {
 	# handler reports it via set_vif(); it does not set IFF_UP itself, so the
 	# port never joins br-lan and no traffic flows. Bring it up here.
 	ip link set "$_ifname" up
+	for _vif in $(bcw_nvget "wl${_unit}_vifs"); do
+		ip link set "$_vif" up 2>/dev/null
+	done
+	for _vif in /sys/class/net/wl${_unit}.*; do
+		[ -e "$_vif" ] || continue
+		_vif="$(basename "$_vif")"
+		case " $(bcw_nvget "wl${_unit}_vifs") " in
+		*" $_vif "*) : ;;
+		*)
+			ip link set "$_vif" nomaster 2>/dev/null
+			ip link set "$_vif" down 2>/dev/null
+			;;
+		esac
+	done
 	bcw_leds apply
 }
 
@@ -445,7 +472,7 @@ bcw_radio_down() {
 
 bcw_all_wl_ifaces() {
 	# Primary netdevs only: wl0, wl1, ... (not the wl0.1 virtual BSS).
-	for _n in /sys/class/net/wl*; do
+	for _n in /sys/class/net/wl[0-9]*; do
 		[ -e "$_n" ] || continue
 		_n="$(basename "$_n")"
 		case "$_n" in *.*) continue ;; esac
@@ -453,28 +480,150 @@ bcw_all_wl_ifaces() {
 	done
 }
 
+bcw_all_wl_netdevs() {
+	# Primary and virtual (wl0.1) netdevs, in driver/sysfs order.
+	for _n in /sys/class/net/wl[0-9]*; do
+		[ -e "$_n" ] || continue
+		basename "$_n"
+	done
+}
+
+# Resolve the bridge a UCI wifi-iface is attached to. Prefer the interface's
+# device when it is an explicit bridge (br-lan/br-vpn); otherwise follow
+# netifd's br-<network> convention.
+bcw_ap_bridge() {
+	_sec="$1"
+	_net="$(uci -q get "wireless.$_sec.network" 2>/dev/null)"
+	[ -n "$_net" ] || { echo "br-lan"; return 0; }
+	_net="${_net%% *}"
+	_dev="$(uci -q get "network.$_net.device" 2>/dev/null)"
+	case "$_dev" in
+	br-*) echo "$_dev"; return 0 ;;
+	esac
+	[ -n "$_dev" ] && [ -d "/sys/class/net/$_dev/bridge" ] && {
+		echo "$_dev"; return 0
+	}
+	echo "br-$_net"
+}
+
+# Emit "bridge netdev" for every AP iface in UCI order. The first AP on a radio
+# is wl<N>, later APs are wl<N>.<k>, matching broadcom.sh's set_vif mapping.
+bcw_ap_bridge_map() {
+	for _radio in $(uci -q show wireless 2>/dev/null | \
+		sed -n 's/^wireless\.\([^.]*\)=wifi-device$/\1/p'); do
+		[ "$(uci -q get "wireless.$_radio.type" 2>/dev/null)" = "broadcom" ] || continue
+		[ "$(uci -q get "wireless.$_radio.disabled" 2>/dev/null)" = "1" ] && continue
+		_band="$(uci -q get "wireless.$_radio.band" 2>/dev/null)"
+		_ifname="$(bcw_band_to_ifname "$_band")"
+		[ -n "$_ifname" ] || continue
+		_unit="${_ifname#wl}"
+		_pk=0
+		for _sec in $(uci -q show wireless 2>/dev/null | \
+			sed -n 's/^wireless\.\([^.]*\)=wifi-iface$/\1/p'); do
+			[ "$(uci -q get "wireless.$_sec.device" 2>/dev/null)" = "$_radio" ] || continue
+			[ "$(uci -q get "wireless.$_sec.mode" 2>/dev/null)" = "ap" ] || continue
+			[ "$(uci -q get "wireless.$_sec.disabled" 2>/dev/null)" = "1" ] && continue
+			if [ "$_pk" -eq 0 ]; then
+				_netdev="$_ifname"
+			else
+				_netdev="wl${_unit}.${_pk}"
+			fi
+			printf '%s %s\n' "$(bcw_ap_bridge "$_sec")" "$_netdev"
+			_pk=$((_pk + 1))
+		done
+	done
+}
+
+# Publish the multi-bridge layout the way libshared/eapd/nas expect it:
+# lan_ifname/lan_ifnames for the first bridge, lan1_ifname/lan1_ifnames for the
+# second, and so on, plus the virtual-BSS lists wlconf/nas consult.
+bcw_security_nvram() {
+	_primary="${1:-br-lan}"
+	[ -d "/sys/class/net/$_primary" ] || _primary="$(bcw_lan_bridge)"
+	[ -n "$_primary" ] || _primary="br-lan"
+
+	_map="$(bcw_ap_bridge_map)"
+	_bridges="$_primary"
+	for _b in $(printf '%s\n' "$_map" | awk 'NF {print $1}' | awk '!seen[$0]++'); do
+		[ "$_b" = "$_primary" ] && continue
+		_bridges="$_bridges $_b"
+	done
+
+	_i=0
+	for _br in $_bridges; do
+		[ "$_i" -ge 4 ] && break
+		if [ "$_i" -eq 0 ]; then
+			_pref="lan"
+		else
+			_pref="lan${_i}"
+		fi
+		_devs="$(printf '%s\n' "$_map" | awk -v b="$_br" '$1==b {print $2}')"
+		bcw_nvset "${_pref}_ifname" "$_br"
+		bcw_nvset "${_pref}_ifnames" "$(echo $_devs)"
+		_hw="$(bcw_ifmac "$_br")"
+		[ -n "$_hw" ] && bcw_nvset "${_pref}_hwaddr" "$_hw"
+		_i=$((_i + 1))
+	done
+	while [ "$_i" -lt 4 ]; do
+		if [ "$_i" -eq 0 ]; then
+			_pref="lan"
+		else
+			_pref="lan${_i}"
+		fi
+		bcw_nvset "${_pref}_ifname" ""
+		bcw_nvset "${_pref}_ifnames" ""
+		rm -f "$NVRAM_DIR/${_pref}_hwaddr" "$NVRAM_OVERRIDE_DIR/${_pref}_hwaddr"
+		_i=$((_i + 1))
+	done
+
+	# Start from the live sysfs order (wl0 wl1) and append any configured
+	# netdev that is not live yet (the virtual BSS before wlconf creates it).
+	# Only AP BSS belong in the per-bridge lan*_ifnames lists.
+	_all="$(echo $(bcw_all_wl_netdevs))"
+	for _if in $(printf '%s\n' "$_map" | awk 'NF {print $2}'); do
+		case " $_all " in *" $_if "*) : ;; *) _all="$_all $_if" ;; esac
+	done
+	_vifs=""
+	for _if in $_all; do
+		case "$_if" in *.*) _vifs="$_vifs $_if" ;; esac
+	done
+	bcw_nvset "wl_ifnames" "$(echo $_all)"
+	bcw_nvset "wl_vifs" "$(echo $_vifs)"
+	bcw_nvset "wl_vifnames" "$(echo $_vifs)"
+}
+
 # Any AP radio carrying WPA? (Open networks need neither daemon.)
 bcw_any_wpa() {
-	for _if in $(bcw_all_wl_ifaces); do
-		_u="${_if#wl}"; _u="${_u%%.*}"
-		[ -n "$(bcw_nvget "wl${_u}_akm")" ] && return 0
+	for _if in $(bcw_all_wl_netdevs); do
+		[ -n "$(bcw_nvget "${_if}_akm")" ] && return 0
 	done
 	return 1
+}
+
+# Enslave each configured AP netdev to its UCI bridge. Netifd normally does
+# this through set_vif(), but a virtual BSS can appear after that call; this
+# idempotent repair covers both primary and virtual interfaces without forcing
+# everything into br-lan.
+bcw_ensure_ap_bridges() {
+	bcw_ap_bridge_map | while read -r _br _dev; do
+		[ -n "$_br" ] && [ -n "$_dev" ] || continue
+		[ -d "/sys/class/net/$_dev" ] || continue
+		[ -d "/sys/class/net/$_br" ] || continue
+		ip link set "$_dev" up 2>/dev/null
+		_cur="$(basename "$(readlink "/sys/class/net/$_dev/master" 2>/dev/null)" 2>/dev/null)"
+		[ "$_cur" = "$_br" ] && continue
+		[ -n "$_cur" ] && ip link set "$_dev" nomaster 2>/dev/null
+		ip link set "$_dev" master "$_br" 2>/dev/null || \
+			brctl addif "$_br" "$_dev" 2>/dev/null
+	done
+	return 0
 }
 
 bcw_security_start() {
 	_bridge="${1:-br-lan}"
 
-	bcw_nvset "lan_ifname" "$_bridge"
-
-	# eapd resolves wl netdev -> bridge, so the radios must be listed here.
-	_lan="$(bcw_nvget lan_ifnames)"
-	for _if in $(bcw_all_wl_ifaces); do
-		case " $_lan " in
-		*" $_if "*) : ;;
-		*) _lan="$(echo $_lan $_if)"; bcw_nvset "lan_ifnames" "$_lan" ;;
-		esac
-	done
+	bcw_security_nvram "$_bridge"
+	bcw_ensure_ap_bridges
 
 	if ! bcw_any_wpa; then
 		bcw_security_stop
@@ -483,8 +632,22 @@ bcw_security_start() {
 
 	# eapd first (nas's only receive path is eapd's relay), then nas. Both
 	# daemonise after initialising, so a non-zero exit is a real failure.
+	# If eapd is already running but its -nas list predates a virtual BSS,
+	# restart the pair so the new netdev is actually served.
+	_eapd_stale=0
+	if pidof eapd >/dev/null 2>&1; then
+		_eapd_pid="$(pidof eapd | awk '{print $1}')"
+		_eapd_cmd="$(tr '\0' ' ' < "/proc/$_eapd_pid/cmdline" 2>/dev/null)"
+		for _if in $(bcw_all_wl_netdevs); do
+			case " $_eapd_cmd " in
+			*" $_if "*) : ;;
+			*) _eapd_stale=1 ;;
+			esac
+		done
+		[ "$_eapd_stale" = 1 ] && bcw_security_stop
+	fi
 	if ! pidof eapd >/dev/null 2>&1; then
-		start-stop-daemon -S -x /usr/sbin/eapd -b -- -nas $(bcw_all_wl_ifaces) \
+		start-stop-daemon -S -x /usr/sbin/eapd -b -- -nas $(bcw_all_wl_netdevs) \
 			>>"$BCW_RUNDIR/eapd.log" 2>&1
 	fi
 	if ! pidof nas >/dev/null 2>&1; then
@@ -549,8 +712,9 @@ bcw_lan_bridge() {
 	[ -n "${BCW_LAN_BRIDGE:-}" ] && { echo "$BCW_LAN_BRIDGE"; return 0; }
 	for _b in /sys/class/net/br-*; do
 		[ -d "$_b/brif" ] || continue
-		for _m in "$_b"/brif/wl*; do
+		for _m in "$_b"/brif/wl[0-9]*; do
 			[ -e "$_m" ] || continue
+			case "$(basename "$_m")" in *.*) continue ;; esac
 			basename "$_b"
 			return 0
 		done
@@ -634,9 +798,16 @@ bcw_ensure_bridge_member() {
 
 # eapd marks (bridge + ifindex) it was started against.
 bcw_daemon_mark() {
-	_bridge="$1"
-	_idx="$(cat "/sys/class/net/$_bridge/ifindex" 2>/dev/null)"
-	printf '%s %s\n' "$_bridge" "$_idx" > "$BCW_RUNDIR/daemons.state"
+	_primary="${1:-br-lan}"
+	: > "$BCW_RUNDIR/daemons.state"
+	_seen=""
+	for _b in "$_primary" $(bcw_ap_bridge_map | awk 'NF {print $1}'); do
+		[ -n "$_b" ] || continue
+		case " $_seen " in *" $_b "*) continue ;; esac
+		_seen="$_seen $_b"
+		_idx="$(cat "/sys/class/net/$_b/ifindex" 2>/dev/null)"
+		printf '%s %s\n' "$_b" "$_idx" >> "$BCW_RUNDIR/daemons.state"
+	done
 }
 
 # Full repair pass for one interface event: MAC hygiene, NVRAM identity, radio
@@ -648,30 +819,26 @@ bcw_security_ensure() {
 	[ -n "$(bcw_all_wl_ifaces)" ] || return 0
 
 	bcw_mac_collision_guard "$_bridge"
+	bcw_security_nvram "$_bridge"
+	bcw_ensure_ap_bridges
 
-	# The NVRAM keys eapd/nas/libshared resolve the radios through.
-	bcw_nvset "lan_ifname" "$_bridge"
-	_lan="$(bcw_nvget lan_ifnames)"
-	for _if in $(bcw_all_wl_ifaces); do
-		case " $_lan " in
-		*" $_if "*) : ;;
-		*) _lan="$(echo $_lan $_if)"; bcw_nvset lan_ifnames "$_lan" ;;
-		esac
-	done
-	_hw="$(bcw_ifmac "$_bridge")"
-	[ -n "$_hw" ] && bcw_nvset lan_hwaddr "$_hw"
-
-	bcw_ensure_bridge_member "$_bridge"
-
-	# If eapd is alive but was started against a different bridge, or the
-	# bridge has since been recreated (new ifindex), its PF_PACKET bind is
+	# If eapd is alive but was started against a different bridge set, or a
+	# bridge has since been recreated (new ifindex), its PF_PACKET binds are
 	# stale and no EAPOL frame will ever reach nas again -- restart both.
 	_state="$(cat "$BCW_RUNDIR/daemons.state" 2>/dev/null)"
-	_cur="$(cat "/sys/class/net/$_bridge/ifindex" 2>/dev/null)"
-	if [ -n "$(pidof eapd 2>/dev/null)" ] && \
-	   [ "$_state" != "$_bridge $_cur" ]; then
+	_stale=0
+	_seen=""
+	for _b in "$_bridge" $(bcw_ap_bridge_map | awk 'NF {print $1}'); do
+		[ -n "$_b" ] || continue
+		case " $_seen " in *" $_b "*) continue ;; esac
+		_seen="$_seen $_b"
+		_cur="$(cat "/sys/class/net/$_b/ifindex" 2>/dev/null)"
+		[ -n "$_cur" ] || continue
+		grep -qxF "$_b $_cur" "$BCW_RUNDIR/daemons.state" 2>/dev/null || _stale=1
+	done
+	if [ -n "$(pidof eapd 2>/dev/null)" ] && [ "$_stale" = 1 ]; then
 		logger -t broadcom-wl \
-			"eapd bound to '${_state:-nothing}' but LAN bridge is '$_bridge $_cur'; restarting eapd+nas"
+			"eapd binding changed (${_state:-nothing}); restarting eapd+nas"
 		bcw_security_stop
 	fi
 
